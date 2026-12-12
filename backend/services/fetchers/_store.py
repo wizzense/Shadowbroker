@@ -5,6 +5,7 @@ Every fetcher imports from here instead of maintaining its own copy.
 """
 
 import copy
+import os
 import threading
 import logging
 import time
@@ -572,3 +573,67 @@ def is_any_active(*layer_names: str) -> bool:
         overrides.get(name, active_layers.get(name, True))
         for name in layer_names
     )
+
+
+# ---------------------------------------------------------------------------
+# Viewer-gated idle pause (SHADOWBROKER_IDLE_PAUSE_S)
+# Heavy background scrapers (GDELT, LiveUAMap, CCTV) check is_viewer_active()
+# before hitting upstream services so an unattended board burns zero CPU/RAM.
+# When SHADOWBROKER_IDLE_PAUSE_S is unset or <= 0, idle gating is disabled.
+# ---------------------------------------------------------------------------
+_VIEWER_ACTIVITY_LOCK = threading.Lock()
+_last_viewer_activity_mono: Optional[float] = None
+
+
+def get_idle_pause_seconds() -> float:
+    """Return SHADOWBROKER_IDLE_PAUSE_S in seconds (0.0 means disabled)."""
+    raw = str(os.getenv("SHADOWBROKER_IDLE_PAUSE_S", "") or "").strip()
+    if not raw:
+        try:
+            from services.config import get_settings
+
+            raw = str(getattr(get_settings(), "SHADOWBROKER_IDLE_PAUSE_S", 0.0) or 0.0)
+        except Exception:
+            return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return val if val > 0.0 else 0.0
+
+
+def record_viewer_activity(*, now: Optional[float] = None) -> float:
+    """Mark that a viewer has actively interacted with the board."""
+    global _last_viewer_activity_mono
+    ts = time.monotonic() if now is None else float(now)
+    with _VIEWER_ACTIVITY_LOCK:
+        _last_viewer_activity_mono = ts
+    return ts
+
+
+def reset_viewer_activity() -> None:
+    """Clear recorded viewer activity (primarily for tests)."""
+    global _last_viewer_activity_mono
+    with _VIEWER_ACTIVITY_LOCK:
+        _last_viewer_activity_mono = None
+
+
+def viewer_idle_seconds(*, now: Optional[float] = None) -> Optional[float]:
+    """Return seconds elapsed since the last viewer request, or None if never seen."""
+    with _VIEWER_ACTIVITY_LOCK:
+        last = _last_viewer_activity_mono
+    if last is None:
+        return None
+    current = time.monotonic() if now is None else float(now)
+    return max(0.0, current - last)
+
+
+def is_viewer_active(*, now: Optional[float] = None) -> bool:
+    """Return True if idle gating is disabled or a viewer was seen within SHADOWBROKER_IDLE_PAUSE_S."""
+    threshold_s = get_idle_pause_seconds()
+    if threshold_s <= 0.0:
+        return True
+    idle_s = viewer_idle_seconds(now=now)
+    if idle_s is None:
+        return False
+    return idle_s <= threshold_s

@@ -218,7 +218,220 @@ def _read_page_payload(page: Any, html: str) -> Any:
     return expression if expression is not None else None
 
 
+_OVENS_EVAL_JS = "() => typeof ovens !== 'undefined' ? JSON.stringify(ovens) : null"
+_OUTER_HTML_EVAL_JS = "() => document.documentElement ? document.documentElement.outerHTML : ''"
+
+
+def _aither_browser_headers() -> dict[str, str]:
+    from services.network_utils import outbound_user_agent
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": outbound_user_agent("liveuamap-aither-browser"),
+    }
+    token = str(os.getenv("AITHER_BROWSER_TOKEN", "") or "").strip()
+    if token and not any(ch in token for ch in "\r\n"):
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _aither_browser_act(
+    base_url: str,
+    session_id: str,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str],
+    timeout_s: int,
+) -> dict[str, Any]:
+    resp = requests.post(
+        f"{base_url}/session/{session_id}/act",
+        json=payload,
+        headers=headers,
+        timeout=(5, timeout_s),
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise ValueError("AitherBrowser /act returned non-object JSON")
+    if data.get("ok") is False:
+        raise RuntimeError(str(data.get("error") or "AitherBrowser action failed"))
+    return data
+
+
+def _fetch_liveuamap_aither_browser(base_url: str) -> list[dict[str, Any]]:
+    """Offload headless LiveUAMap scraping to remote AitherBrowser HTTP service.
+
+    Uses AitherBrowser's ``/session/open``, ``/session/{sid}/act``, and
+    ``/session/{sid}/close`` endpoints (backed by the CPU-only Obscura CDP
+    engine when configured on the service) so ShadowBroker never spawns a
+    local Playwright Chromium process.
+    """
+    open_now, remaining_s = _browser_circuit_open()
+    if open_now:
+        logger.info(
+            "LiveUAMap browser provider circuit open; skipping AitherBrowser for another %ss",
+            remaining_s,
+        )
+        return []
+
+    timeout_s = _bounded_int_env("AITHER_BROWSER_TIMEOUT_S", 60, minimum=5, maximum=120)
+    engine = str(os.getenv("AITHER_BROWSER_ENGINE", "") or "").strip()
+    headers = _aither_browser_headers()
+
+    all_markers: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    successful_regions = 0
+    failed_regions = 0
+    session_id = ""
+
+    try:
+        open_payload: dict[str, Any] = {
+            "headless": True,
+            "viewport_width": 1920,
+            "viewport_height": 1080,
+            "capture_console": False,
+        }
+        if engine:
+            open_payload["engine"] = engine
+
+        open_resp = requests.post(
+            f"{base_url}/session/open",
+            json=open_payload,
+            headers=headers,
+            timeout=(5, timeout_s),
+        )
+        open_resp.raise_for_status()
+        open_data = open_resp.json()
+        session_id = str((open_data or {}).get("session_id") or "").strip()
+        if not session_id:
+            raise ValueError("AitherBrowser /session/open did not return session_id")
+
+        for region in _REGIONS:
+            try:
+                logger.info(
+                    "Fetching LiveUAMap region via AitherBrowser: %s",
+                    region["name"],
+                )
+                _aither_browser_act(
+                    base_url,
+                    session_id,
+                    {"action": "goto", "value": region["url"], "timeout_ms": 60_000},
+                    headers=headers,
+                    timeout_s=timeout_s,
+                )
+                _aither_browser_act(
+                    base_url,
+                    session_id,
+                    {"action": "wait", "timeout_ms": 5_000},
+                    headers=headers,
+                    timeout_s=timeout_s,
+                )
+
+                eval_data = _aither_browser_act(
+                    base_url,
+                    session_id,
+                    {"action": "eval", "value": _OVENS_EVAL_JS},
+                    headers=headers,
+                    timeout_s=timeout_s,
+                )
+                payload: Any = eval_data.get("value")
+                html = ""
+                if not payload:
+                    html_data = _aither_browser_act(
+                        base_url,
+                        session_id,
+                        {"action": "eval", "value": _OUTER_HTML_EVAL_JS},
+                        headers=headers,
+                        timeout_s=timeout_s,
+                    )
+                    html = str(html_data.get("value") or "")
+                    payload = extract_ovens_expression(html)
+
+                if payload is None:
+                    if _looks_like_challenge(html):
+                        logger.warning(
+                            "LiveUAMap %s appears to be serving an access challenge; "
+                            "leaving this region empty",
+                            region["name"],
+                        )
+                    else:
+                        logger.warning(
+                            "LiveUAMap %s did not expose an ovens payload",
+                            region["name"],
+                        )
+                    failed_regions += 1
+                    continue
+
+                candidates = normalize_liveuamap_payload(payload)
+                region_markers = _format_markers(
+                    candidates,
+                    region=region["name"],
+                    base_url=region["url"],
+                    provider="aither_browser",
+                    seen_ids=seen_ids,
+                )
+                if not region_markers:
+                    if _looks_like_challenge(html):
+                        logger.warning(
+                            "LiveUAMap %s returned no markers and appears challenge-gated",
+                            region["name"],
+                        )
+                    else:
+                        logger.warning(
+                            "LiveUAMap %s payload contained no recognizable point markers (%s)",
+                            region["name"],
+                            payload_shape(payload),
+                        )
+                    failed_regions += 1
+                    continue
+
+                all_markers.extend(region_markers)
+                successful_regions += 1
+            except Exception as exc:
+                failed_regions += 1
+                logger.warning(
+                    "LiveUAMap %s AitherBrowser fetch failed: %s",
+                    region["name"],
+                    exc,
+                )
+    except Exception as exc:
+        _record_browser_failure(f"AitherBrowser offload failed: {exc}")
+        return []
+    finally:
+        if session_id:
+            try:
+                requests.post(
+                    f"{base_url}/session/{session_id}/close",
+                    headers=headers,
+                    timeout=(3, 10),
+                )
+            except Exception as exc:
+                logger.debug("AitherBrowser session %s close failed: %s", session_id, exc)
+
+    if successful_regions:
+        _record_browser_success()
+        logger.info(
+            "LiveUAMap AitherBrowser provider normalized %s markers from %s/%s regions",
+            len(all_markers),
+            successful_regions,
+            len(_REGIONS),
+        )
+        return all_markers
+
+    _record_browser_failure(
+        f"all {failed_regions or len(_REGIONS)} regions failed or drifted (AitherBrowser)"
+    )
+    return []
+
+
 def _fetch_liveuamap_browser() -> list[dict[str, Any]]:
+    from services.liveuamap_settings import aither_browser_url
+
+    remote_browser_url = aither_browser_url()
+    if remote_browser_url:
+        return _fetch_liveuamap_aither_browser(remote_browser_url)
+
     open_now, remaining_s = _browser_circuit_open()
     if open_now:
         logger.info(

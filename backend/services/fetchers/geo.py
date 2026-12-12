@@ -174,9 +174,12 @@ def fetch_frontlines():
 @with_retry(max_retries=1, base_delay=3)
 def fetch_gdelt():
     """Fetch GDELT global military incidents (slow — downloads 32 ZIP files)."""
-    from services.fetchers._store import is_any_active
+    from services.fetchers._store import is_any_active, is_viewer_active
 
     if not is_any_active("global_incidents"):
+        return
+    if not is_viewer_active():
+        logger.info("GDELT fetch skipped: no active viewer within SHADOWBROKER_IDLE_PAUSE_S")
         return
     try:
         from services.geopolitics import fetch_global_military_incidents
@@ -197,9 +200,12 @@ def fetch_geopolitics():
 
 
 def update_liveuamap():
-    from services.fetchers._store import is_any_active
+    from services.fetchers._store import is_any_active, is_viewer_active
 
     if not is_any_active("global_incidents"):
+        return
+    if not is_viewer_active():
+        logger.info("LiveUAMap scraper skipped: no active viewer within SHADOWBROKER_IDLE_PAUSE_S")
         return
     if not liveuamap_scraper_enabled():
         from services.liveuamap_settings import liveuamap_requires_ui_opt_in

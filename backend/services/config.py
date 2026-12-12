@@ -1,5 +1,6 @@
 """Typed configuration via pydantic-settings."""
 
+import os
 from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -25,6 +26,15 @@ class Settings(BaseSettings):
     # Runtime
     CORS_ORIGINS: str = ""
     FETCH_SLOW_THRESHOLD_S: float = 5.0
+    # Phase 2 perf: offload headless scraping to AitherBrowser (e.g. http://aitheros-browser:8132)
+    AITHER_BROWSER_URL: str = ""
+    AITHER_BROWSER_TOKEN: str = ""
+    AITHER_BROWSER_ENGINE: str = ""
+    AITHER_BROWSER_TIMEOUT_S: int = 60
+    # Phase 2 perf: pause heavy scrapers (GDELT/LiveUAMap/CCTV) after N idle seconds (0 = disabled)
+    SHADOWBROKER_IDLE_PAUSE_S: float = 0.0
+    # Phase 2 perf: set false to disable .onion / Tor mesh peer sync and SOCKS5 retries
+    SHADOWBROKER_MESH_TOR_ENABLED: bool = True
     MESH_STRICT_SIGNATURES: bool = True
     MESH_DEBUG_MODE: bool = False
     MESH_MQTT_EXTRA_ROOTS: str = ""
@@ -384,6 +394,24 @@ def get_settings() -> Settings:
     except Exception:
         pass
     return Settings()
+
+
+def mesh_tor_enabled() -> bool:
+    """Return whether Tor/.onion mesh transport is enabled.
+
+    Checks ``SHADOWBROKER_MESH_TOR_ENABLED`` in ``os.environ`` first so runtime
+    overrides and tests take effect immediately without clearing the settings
+    cache; defaults to True for backward compatibility.
+    """
+    raw = str(os.getenv("SHADOWBROKER_MESH_TOR_ENABLED", "") or "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    try:
+        return bool(getattr(get_settings(), "SHADOWBROKER_MESH_TOR_ENABLED", True))
+    except Exception:
+        return True
 
 
 def private_clearnet_fallback_requested(settings: Settings | None = None) -> str:

@@ -80,9 +80,14 @@ def _configured_seed_peer_urls() -> list[str]:
 
 
 def _seed_manifest_peers() -> list[dict[str, str]]:
+    from services.config import mesh_tor_enabled
+
+    tor_allowed = mesh_tor_enabled()
     peers: list[dict[str, str]] = []
     for peer_url in _configured_seed_peer_urls():
         transport = str(peer_transport_kind(peer_url) or "")
+        if transport == "onion" and not tor_allowed:
+            continue
         if _private_transport_required() and transport != "onion":
             continue
         peers.append(
@@ -301,7 +306,16 @@ def refresh_swarm_manifest_from_seeds(*, now: float | None = None, force: bool =
     if not _signer_public_key_b64():
         return {"ok": False, "detail": "MESH_BOOTSTRAP_SIGNER_PUBLIC_KEY is not configured"}
 
-    seed_urls = _configured_seed_peer_urls()
+    from services.config import mesh_tor_enabled
+
+    tor_allowed = mesh_tor_enabled()
+    seed_urls = [
+        url
+        for url in _configured_seed_peer_urls()
+        if tor_allowed or str(peer_transport_kind(url) or "") != "onion"
+    ]
+    if not seed_urls and not tor_allowed:
+        return {"ok": True, "skipped": True, "reason": "mesh_tor_disabled"}
     last_error = "bootstrap seeds unreachable; local node will retry"
     for seed_url in seed_urls:
         manifest = fetch_remote_bootstrap_manifest(seed_url, now=timestamp)
