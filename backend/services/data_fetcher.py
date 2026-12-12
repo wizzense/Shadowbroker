@@ -549,6 +549,32 @@ def _load_static_infrastructure_for_startup() -> None:
             logger.warning("Startup static infrastructure load failed for %s: %s", func.__name__, e)
 
 
+def _execute_cctv_ingest_cycle(cctv_ingestors) -> bool:
+    """Run CCTV ingestors when both the CCTV layer and a viewer are active.
+
+    Returns True if the ingest cycle ran, False if skipped by layer or idle gate.
+    """
+    from services.fetchers._store import is_any_active, is_viewer_active
+
+    if not is_any_active("cctv"):
+        return False
+    if not is_viewer_active():
+        logger.info("CCTV ingest cycle skipped: no active viewer within SHADOWBROKER_IDLE_PAUSE_S")
+        return False
+    for ingestor, name in cctv_ingestors:
+        _run_task_with_health(ingestor.ingest, name)
+    # Refresh in-memory CCTV data immediately after ingest
+    try:
+        from services.cctv_pipeline import get_all_cameras
+        from services.fetchers.infrastructure import fetch_cctv
+
+        fetch_cctv()
+        logger.info(f"CCTV ingest cycle complete — {len(get_all_cameras())} cameras in DB")
+    except Exception as e:
+        logger.warning(f"CCTV post-ingest refresh failed: {e}")
+    return True
+
+
 def _run_delayed_startup_heavy_refresh() -> None:
     if _STARTUP_HEAVY_REFRESH_DELAY_S > 0:
         logger.info(
@@ -955,6 +981,11 @@ def start_scheduler():
 
     # GDELT — every 30 minutes (downloads 32 ZIP files per call, avoid rate limits)
     def _fetch_gdelt_with_gt():
+        from services.fetchers._store import is_viewer_active
+
+        if not is_viewer_active():
+            logger.info("Scheduled GDELT+GT cycle paused: no active viewer within SHADOWBROKER_IDLE_PAUSE_S")
+            return
         fetch_gdelt()
         try:
             from analytics.integration import maybe_refresh_gt_analytics
@@ -1033,20 +1064,7 @@ def start_scheduler():
     _cctv_ingestors = scheduled_cctv_ingestors()
 
     def _run_cctv_ingest_cycle():
-        from services.fetchers._store import is_any_active
-
-        if not is_any_active("cctv"):
-            return
-        for ingestor, name in _cctv_ingestors:
-            _run_task_with_health(ingestor.ingest, name)
-        # Refresh in-memory CCTV data immediately after ingest
-        try:
-            from services.cctv_pipeline import get_all_cameras
-            from services.fetchers.infrastructure import fetch_cctv
-            fetch_cctv()
-            logger.info(f"CCTV ingest cycle complete — {len(get_all_cameras())} cameras in DB")
-        except Exception as e:
-            logger.warning(f"CCTV post-ingest refresh failed: {e}")
+        _execute_cctv_ingest_cycle(_cctv_ingestors)
 
     _scheduler.add_job(
         lambda: _run_task_with_health_on_executor(

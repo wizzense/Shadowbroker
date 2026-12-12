@@ -76,6 +76,34 @@ def liveuamap_api_configured() -> bool:
     return bool(url and _valid_https_url(url))
 
 
+def aither_browser_url() -> str:
+    """Return normalized AITHER_BROWSER_URL when configured, else empty string.
+
+    Allows http:// or https:// endpoints (e.g. http://aitheros-browser:8132)
+    with a non-empty hostname and no embedded credentials.
+    """
+    raw = str(os.getenv("AITHER_BROWSER_URL", "") or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return ""
+    return raw.rstrip("/")
+
+
+def aither_browser_configured() -> bool:
+    """Whether an operator configured AitherBrowser HTTP offload."""
+    return bool(aither_browser_url())
+
+
 def liveuamap_browser_scraper_enabled() -> bool:
     """Whether the existing Playwright provider may contact LiveUAMap.
 
@@ -133,6 +161,7 @@ def liveuamap_scraper_status() -> dict[str, Any]:
         # Additive provider/UX diagnostics.
         "ui_choice_recorded": liveuamap_ui_choice_recorded(),
         "api_configured": api_configured,
+        "aither_browser_configured": aither_browser_configured(),
         "enrichment_enabled": enrichment_enabled,
         "provider_mode": provider_mode,
     }

@@ -1254,30 +1254,43 @@ def _is_private_infonet_transport(transport: str) -> bool:
 
 
 def _filter_infonet_sync_records(records: list[Any]) -> list[Any]:
-    if not _infonet_private_transport_required():
-        return records
-    return [
-        record
-        for record in records
-        if _is_private_infonet_transport(str(getattr(record, "transport", "") or ""))
-    ]
+    from services.config import mesh_tor_enabled
+
+    tor_allowed = mesh_tor_enabled()
+    private_required = _infonet_private_transport_required()
+    filtered = []
+    for record in records:
+        transport = str(getattr(record, "transport", "") or "").strip().lower()
+        if transport == "onion" and not tor_allowed:
+            continue
+        if private_required and not _is_private_infonet_transport(transport):
+            continue
+        filtered.append(record)
+    return filtered
 
 
 def _infonet_peer_url_allowed(peer_url: str) -> bool:
+    from services.config import mesh_tor_enabled
+
+    transport = peer_transport_kind(peer_url)
+    if transport == "onion" and not mesh_tor_enabled():
+        return False
     if not _infonet_private_transport_required():
         return True
-    return _is_private_infonet_transport(peer_transport_kind(peer_url))
+    return _is_private_infonet_transport(transport)
 
 
 def _filter_infonet_peer_urls(peer_urls: list[str]) -> list[str]:
-    if not _infonet_private_transport_required():
-        return peer_urls
     return [peer_url for peer_url in peer_urls if _infonet_peer_url_allowed(peer_url)]
 
 
 def _infonet_peer_requests_proxies(normalized_peer_url: str) -> dict[str, str] | None:
     """Return requests proxy settings for a sync/push peer, enforcing private policy."""
+    from services.config import mesh_tor_enabled
+
     transport = peer_transport_kind(normalized_peer_url)
+    if transport == "onion" and not mesh_tor_enabled():
+        raise RuntimeError("onion peer requests disabled by SHADOWBROKER_MESH_TOR_ENABLED=false")
     if _infonet_private_transport_required() and not _is_private_infonet_transport(transport):
         raise RuntimeError(_infonet_private_transport_error())
     if transport != "onion":
@@ -1334,6 +1347,12 @@ def _ensure_infonet_private_transport_ready(reason: str = "") -> bool:
     do that lazily in the worker instead of making users manually open another
     panel just to participate in the Infonet.
     """
+    from services.config import mesh_tor_enabled
+
+    if not mesh_tor_enabled():
+        logger.debug("Infonet Tor/onion transport disabled by SHADOWBROKER_MESH_TOR_ENABLED=false")
+        return False
+
     if not _infonet_private_transport_required():
         return True
 
@@ -2139,11 +2158,18 @@ def _start_infonet_node_runtime(reason: str = "startup") -> None:
             if not _participant_node_enabled():
                 logger.info("Infonet participant auto-enabled for private seed sync")
                 _set_participant_node_enabled(True)
-            threading.Thread(
-                target=lambda: _ensure_infonet_private_transport_ready(reason),
-                daemon=True,
-                name="infonet-private-transport-warmup",
-            ).start()
+            from services.config import mesh_tor_enabled
+
+            if mesh_tor_enabled():
+                threading.Thread(
+                    target=lambda: _ensure_infonet_private_transport_ready(reason),
+                    daemon=True,
+                    name="infonet-private-transport-warmup",
+                ).start()
+            else:
+                logger.info(
+                    "Infonet Tor/onion warmup skipped (SHADOWBROKER_MESH_TOR_ENABLED=false)"
+                )
             _NODE_SYNC_STOP.clear()
             if not _NODE_RUNTIME_THREADS_STARTED:
                 threading.Thread(target=_public_infonet_sync_loop, daemon=True).start()
@@ -2326,6 +2352,8 @@ def _http_gate_pull_loop() -> None:
                     import hashlib as _hashlib_pull
                     discovery_hmac = _hmac_pull.new(peer_key, discovery_body, _hashlib_pull.sha256).hexdigest()
 
+                    if not _infonet_peer_url_allowed(normalized):
+                        continue
                     timeout = int(get_settings().MESH_RELAY_PUSH_TIMEOUT_S or 10)
                     proxies = _infonet_peer_requests_proxies(normalized)
                     discovery_kwargs: dict[str, Any] = {
@@ -2479,6 +2507,8 @@ def _http_gate_push_loop() -> None:
                         import hashlib as _hashlib_mod3
                         hmac_hex = _hmac_mod3.new(peer_key, body_bytes, _hashlib_mod3.sha256).hexdigest()
 
+                        if not _infonet_peer_url_allowed(normalized):
+                            continue
                         timeout = int(get_settings().MESH_RELAY_PUSH_TIMEOUT_S or 10)
                         proxies = _infonet_peer_requests_proxies(normalized)
                         request_kwargs: dict[str, Any] = {
@@ -2973,6 +3003,28 @@ _NO_STORE_HEADERS = {
     "Cache-Control": "no-store, max-age=0",
     "Pragma": "no-cache",
 }
+_VIEWER_ACTIVITY_PREFIXES = (
+    "/api/live-data",
+    "/api/bootstrap/critical",
+    "/api/viewport",
+    "/api/layers",
+    "/api/cctv",
+    "/api/gdelt",
+    "/api/trail/",
+    "/api/refresh",
+)
+
+
+@app.middleware("http")
+async def track_viewer_activity(request: Request, call_next):
+    path = _request_scope_path(request)
+    if path.startswith(_VIEWER_ACTIVITY_PREFIXES):
+        from services.fetchers._store import record_viewer_activity
+
+        record_viewer_activity()
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def mesh_security_headers(request: Request, call_next):
     response = await call_next(request)
