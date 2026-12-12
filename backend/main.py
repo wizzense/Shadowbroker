@@ -2352,6 +2352,8 @@ def _http_gate_pull_loop() -> None:
                     import hashlib as _hashlib_pull
                     discovery_hmac = _hmac_pull.new(peer_key, discovery_body, _hashlib_pull.sha256).hexdigest()
 
+                    if not _infonet_peer_url_allowed(normalized):
+                        continue
                     timeout = int(get_settings().MESH_RELAY_PUSH_TIMEOUT_S or 10)
                     proxies = _infonet_peer_requests_proxies(normalized)
                     discovery_kwargs: dict[str, Any] = {
@@ -2505,6 +2507,8 @@ def _http_gate_push_loop() -> None:
                         import hashlib as _hashlib_mod3
                         hmac_hex = _hmac_mod3.new(peer_key, body_bytes, _hashlib_mod3.sha256).hexdigest()
 
+                        if not _infonet_peer_url_allowed(normalized):
+                            continue
                         timeout = int(get_settings().MESH_RELAY_PUSH_TIMEOUT_S or 10)
                         proxies = _infonet_peer_requests_proxies(normalized)
                         request_kwargs: dict[str, Any] = {
